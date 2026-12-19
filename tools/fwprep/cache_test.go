@@ -148,6 +148,80 @@ func TestRewritePauthSections(t *testing.T) {
 	}
 }
 
+// Exercise all widths and opcode bytes through the image scanner, including
+// words with similar encodings that the individual decoders must leave alone.
+func TestRewriteOpcodeFilter(t *testing.T) {
+	b, m := pauthImage("test")
+	code := b[m.foff+0x1000:]
+	var input, want []uint32
+	for _, c := range pauthCases {
+		input = append(input, c.in)
+	}
+	for i := range 256 {
+		input = append(input, uint32(i)<<24|0xbfc123)
+	}
+	for i, w := range input {
+		le.PutUint32(code[i*4:], w)
+		switch {
+		case plainPauth(w) != 0:
+			w = plainPauth(w)
+		case w&xpacdMask == xpaci:
+			w = insnNop
+		case plainLdapr(w) != 0:
+			w = plainLdapr(w)
+		case softPacga(w) != 0:
+			w = softPacga(w)
+		}
+		want = append(want, w)
+	}
+	le.PutUint64(b[m.foff+32+72+40:], uint64(len(input))*4)
+	rewriteCode(b, m, Options{NoPauth: true, Ldar: true, SoftPacga: true})
+	for i, word := range want {
+		if got := le.Uint32(code[i*4:]); got != word {
+			t.Errorf("%#08x became %#08x, want %#08x", input[i], got, word)
+		}
+	}
+}
+
+func BenchmarkRewriteCode(b *testing.B) {
+	const size = 1 << 20
+	src, m := pauthImage("test")
+	src = append(src[:m.foff+0x1000], make([]byte, size)...)
+	m.size = 0x1000 + size
+	le.PutUint64(src[m.foff+32+72+40:], size)
+	// A varied mix of loads, arithmetic, branches and one rewrite per 16 words.
+	ops := [...]uint32{
+		0xf9400020, 0x91000400, 0xb4000089, 0x94000001,
+		0xa9bf7bfd, 0xd503201f, 0x910003fd, 0x90000000,
+		0x52800000, 0x54000081, 0xf9000020, 0xeb01013f,
+		0xa8c17bfd, 0x14000001, 0xaa0003e1, insnRetab,
+	}
+	seed := uint32(1)
+	for i := range size / 4 {
+		seed = 1664525*seed + 1013904223
+		le.PutUint32(src[int(m.foff)+0x1000+i*4:], ops[seed>>28])
+	}
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{"default", Options{}},
+		{"all", Options{NoPauth: true, Ldar: true, NoLse2: true, SoftPacga: true}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			dst := make([]byte, len(src))
+			b.SetBytes(size)
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(dst, src)
+				if rewriteCode(dst, m, tc.opts) == 0 {
+					b.Fatal("no instructions rewritten")
+				}
+			}
+		})
+	}
+}
+
 // A mapping with no image holds the cache's stubs: only a stub's own branch changes.
 func TestRewriteStubs(t *testing.T) {
 	const foff = 0x4000
@@ -347,6 +421,30 @@ func TestMalformedCacheHeader(t *testing.T) {
 			le.PutUint32(b[0x13c:], 1)
 			le.PutUint64(b[0x40+24:], 0x2000) // slide info offset
 			le.PutUint64(b[0x40+32:], 0x100)  // slide info size
+		}},
+		{"slide table outside its declared size", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)
+			le.PutUint64(b[0x80+24:], 0x180)
+			le.PutUint64(b[0x80+32:], 24)
+			le.PutUint32(b[0x180:], 5)
+			le.PutUint32(b[0x184:], 0x100)
+			le.PutUint32(b[0x188:], 1)
+			le.PutUint16(b[0x198:], pageAttrNoRebase)
+		}},
+		{"chain crosses into next page", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)
+			le.PutUint64(b[0x80+24:], 0x180)
+			le.PutUint64(b[0x80+32:], 28)
+			le.PutUint32(b[0x180:], 5)
+			le.PutUint32(b[0x184:], 0x80)
+			le.PutUint32(b[0x188:], 2)
+			le.PutUint16(b[0x198:], 0x78)
+			le.PutUint16(b[0x19a:], pageAttrNoRebase)
+			le.PutUint64(b[0x78:], 1<<52)
 		}},
 		{"rebase chain out of the file", func(b []byte) {
 			le.PutUint32(b[0x138:], 0x80)

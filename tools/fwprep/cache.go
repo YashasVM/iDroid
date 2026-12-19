@@ -442,10 +442,10 @@ func plainMappings(b []byte) ([]mapping, error) {
 }
 
 func applySlideV5(b []byte, m mapping) (int, error) {
-	if m.sfoff > uint64(len(b)) {
+	if !m.inFile(b) {
 		return 0, fmt.Errorf("slide info out of range (mapping at %#x)", m.addr)
 	}
-	s := b[m.sfoff:]
+	s := b[m.sfoff : m.sfoff+m.sfsize]
 	if len(s) < 24 {
 		return 0, fmt.Errorf("short slide info (mapping at %#x)", m.addr)
 	}
@@ -453,7 +453,7 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 	if version != 5 {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
 	}
-	if uint64(count)*2+24 > uint64(len(s)) {
+	if pageSize < 8 || uint64(count)*2+24 > uint64(len(s)) || uint64(count)*uint64(pageSize) > m.size {
 		return 0, fmt.Errorf("slide info page table out of range (mapping at %#x)", m.addr)
 	}
 	valueAdd := le.Uint64(s[16:])
@@ -463,12 +463,14 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		if start == pageAttrNoRebase {
 			continue
 		}
-		loc := m.foff + uint64(page)*uint64(pageSize) + uint64(start)
+		base := m.foff + uint64(page)*uint64(pageSize)
+		data := b[base : base+uint64(pageSize)]
+		loc := uint64(start)
 		for {
-			if loc > uint64(len(b)) || uint64(len(b))-loc < 8 {
+			if loc+8 > uint64(len(data)) {
 				return fixed, fmt.Errorf("rebase chain out of range (mapping at %#x)", m.addr)
 			}
-			raw := le.Uint64(b[loc:])
+			raw := le.Uint64(data[loc:])
 			offset := raw & (1<<34 - 1)
 			next := (raw >> 52) & 0x7FF
 			var value uint64
@@ -477,7 +479,7 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 			} else {
 				value = (valueAdd + offset) | ((raw>>34)&0xFF)<<56
 			}
-			le.PutUint64(b[loc:], value)
+			le.PutUint64(data[loc:], value)
 			fixed++
 			if next == 0 {
 				break
@@ -598,7 +600,7 @@ func emptySlotCheck(b []byte, off, start, end uint64) uint32 {
 		return 0
 	}
 	next := target(off-4, bne)
-	if next < start || next+4 > end {
+	if next < start || next > end-4 {
 		return 0
 	}
 	cbz := le.Uint32(b[next:])
@@ -701,7 +703,8 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
 		return 0
 	}
 	// The load commands: (offset, cmd, size) of each that fits.
-	var cmds [][3]uint64
+	var local [32][3]uint64
+	cmds := local[:0]
 	for i, lc := uint32(0), h+32; i < ncmds && lc+8 <= cmdsEnd; i++ {
 		cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
 		if size < 8 || lc+size > cmdsEnd {
@@ -721,30 +724,54 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
 		nsects := uint64(le.Uint32(b[lc+64:]))
 		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
 			addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
-			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || ssize > m.size || addr-m.addr > m.size-ssize {
 				continue
 			}
 			from := m.foff + addr - m.addr
-			for off := from; off+4 <= from+ssize; off += 4 {
-				w := le.Uint32(b[off:])
-				p := plainPauth(w)
-				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
-					p = insnNop
-				}
-				if p == 0 && o.Ldar {
-					p = plainLdapr(w)
-				}
-				if p == 0 && o.NoLse2 {
-					p = emptySlotCheck(b, off, from, from+ssize)
-				}
-				if p == 0 && o.SoftPacga {
-					p = softPacga(w)
-				}
-				if p != 0 {
-					le.PutUint32(b[off:], p)
-					n++
-				}
-			}
+			n += rewriteSection(b[from:from+ssize], o)
+		}
+	}
+	return n
+}
+
+// Most words cannot match any rewrite. Check just the opcode byte before
+// decoding operands. LDAPR has four widths and shares its X form with LDRAA
+// in this table. The full masks still decide which words to replace.
+var rewriteOpcode = [256]bool{
+	authBranchZero >> 24: true, // also RETAA and RETAB
+	authBranchReg >> 24:  true,
+	pacAut >> 24:         true, // also AUT, XPACI and XPACD
+	ldraa >> 24:          true,
+	ldapr >> 24:          true,
+	ldapr>>24 | 0x40:     true,
+	ldapr>>24 | 0x80:     true,
+	bucketSign >> 24:     true,
+	pacga >> 24:          true,
+}
+
+func rewriteSection(code []byte, o Options) int {
+	n := 0
+	for rest := code; len(rest) >= 4; rest = rest[4:] {
+		if !rewriteOpcode[rest[3]] {
+			continue
+		}
+		w := le.Uint32(rest)
+		p := plainPauth(w)
+		if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
+			p = insnNop
+		}
+		if p == 0 && o.Ldar {
+			p = plainLdapr(w)
+		}
+		if p == 0 && o.NoLse2 && w == bucketSign {
+			p = emptySlotCheck(code, uint64(len(code)-len(rest)), 0, uint64(len(code)))
+		}
+		if p == 0 && o.SoftPacga {
+			p = softPacga(w)
+		}
+		if p != 0 {
+			le.PutUint32(rest, p)
+			n++
 		}
 	}
 	return n
@@ -1359,7 +1386,7 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
 )
 
