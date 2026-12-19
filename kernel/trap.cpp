@@ -51,10 +51,10 @@ const char* mach_name(int n) {
   return "?";
 }
 
-static void call(ucontext_t* uc) {
+static void call(ucontext_t* uc, ThreadHost* th) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
-  Ctx c{uc, current_thread()};
+  Ctx c{uc, th};
   // Looking at the clock costs a third of the shortest traps: each thread does it at its first
   // one and then at every 16th.
   if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
@@ -82,10 +82,16 @@ static void call(ucontext_t* uc) {
     }
     return;
   }
+  // The saved registers already form the argument array. Keep a snapshot for
+  // tracing across calls that replace the context (e.g. workqueue returns).
+  uint64_t saved[9];
+  const uint64_t* a = x;
+  if (__builtin_expect(log_on(Log::kTrap), 0)) {
+    memcpy(saved, x, sizeof saved);
+    a = saved;
+  }
   if (static_cast<int64_t>(num) < 0) {
-    int n = static_cast<int>(-static_cast<int64_t>(num));
-    uint64_t a[9];
-    for (int i = 0; i < 9; ++i) a[i] = x[i];
+    int n = static_cast<int>(0 - num);
     ILOG(kEnter, "[%d] > mach %s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, mach_name(n),
          (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
@@ -101,13 +107,11 @@ static void call(ucontext_t* uc) {
   const uint64_t orig_x0 = x[0];
   const uint64_t orig_x16 = x[16];
   const uint64_t orig_pstate = uc->uc_mcontext.pstate;
-  uint64_t a[9];
   if (n == 0) {
     n = static_cast<int>(x[0]);
-    for (int i = 0; i < 8; ++i) a[i] = x[i + 1];
-    a[8] = 0;
-  } else {
-    for (int i = 0; i < 9; ++i) a[i] = x[i];
+    memcpy(saved, x + 1, 8 * sizeof(*x));
+    saved[8] = 0;
+    a = saved;
   }
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
@@ -174,9 +178,9 @@ static void call(ucontext_t* uc) {
 
 // Every system call of the guest. A thread of a process that ends, by another one's doing, neither
 // begins one nor gets back from it.
-void dispatch(ucontext_t* uc) {
+void dispatch(ucontext_t* uc, ThreadHost* th) {
   proc::stay_if_ending();
-  call(uc);
+  call(uc, th);
   proc::stay_if_ending();
 }
 

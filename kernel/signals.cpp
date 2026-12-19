@@ -1524,7 +1524,7 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
 
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_enter(th, uc);
-  trap::dispatch(uc);
+  trap::dispatch(uc, th);
   call_leave(th, uc);
 }
 
@@ -1712,7 +1712,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
       if (th) call_enter(th, uc);
-      trap::dispatch(uc);
+      trap::dispatch(uc, th);
       if (th) {
         call_leave(th, uc);
         // Linux rt_sigreturn restores uc_sigmask on return from SIGSYS; mirror the
