@@ -14,7 +14,7 @@ void wait(std::atomic<uint32_t>* value);
 // Takes one if *value is not zero; darwin::EAGAIN_ when it is (sem_trywait).
 int trywait(std::atomic<uint32_t>* value);
 
-// Adds one and wakes the waiters (sem_post).
+// Adds one and wakes one waiter (sem_post).
 void post(std::atomic<uint32_t>* value);
 
 }  // namespace idroid::sem

@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstddef>
@@ -54,10 +55,10 @@ uint8_t* g_base;
 size_t g_page;
 
 int class_of(size_t n) {
-  size_t c = 32;
-  for (int i = 0; i < kClasses; ++i, c <<= 1)
-    if (n <= c) return i;
-  return -1;
+  // Ceiling log2 of the block size, relative to the 32-byte class.
+  if (n <= 32) return 0;
+  const int c = static_cast<int>(std::bit_width(n - 1)) - 5;
+  return c < kClasses ? c : -1;
 }
 
 }  // namespace
@@ -178,9 +179,14 @@ bool thread_alive(uint32_t tid) {
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
-  ssize_t n = read(fd, buf, sizeof buf - 1);
+  ssize_t n;
+  do n = read(fd, buf, sizeof buf - 1); while (n < 0 && errno == EINTR);
+  const int error = errno;
   close(fd);
-  if (n <= 0) return false;
+  // A transient read error is not evidence that the owner died. Stealing
+  // from a live thread would let both modify the shared table at once.
+  if (n < 0) return error != ENOENT && error != ESRCH;
+  if (n == 0) return false;
   buf[n] = 0;
   const char* paren = strrchr(buf, ')');
   return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
@@ -227,6 +233,7 @@ void Lock::lock() {
                               tid_i != g_q->stopper_tid.load(std::memory_order_acquire);
     if (drop_quiesce && leave_outer_lock()) park_forever();
     struct timespec ts = {0, kOwnerCheckNs};
+    const int saved_errno = errno;
     long r = syscall(SYS_futex, &s_, FUTEX_WAIT, v, &ts, nullptr, 0);
     const int wait_errno = errno;
     if (drop_quiesce && !try_enter_lock(tid_i, r == 0 ? &s_ : nullptr)) {
@@ -238,9 +245,11 @@ void Lock::lock() {
       // whoever replaces the dead owner's word has the lock.
       if (s_.compare_exchange_strong(v, tid | kWaiters, std::memory_order_acquire)) {
         logf("ikernel: recovered a lock whose owner (thread %u) died", v & kTid);
+        errno = saved_errno;
         return;
       }
     }
+    errno = saved_errno;
   }
 }
 
@@ -341,6 +350,12 @@ bool wait_raw(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, boo
 }
 
 bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
+  // A wake can race the gap between dropping a table lock and waiting.
+  // Avoid both a futile syscall and giving up a runnable worker slot.
+  if (w->load(std::memory_order_acquire) != expect) {
+    if (interrupted) *interrupted = false;
+    return true;
+  }
   threads::BlockingGuard bg;
   return wait_raw(w, expect, timeout_ns, interrupted);
 }

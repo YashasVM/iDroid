@@ -2,6 +2,7 @@
 
 #include "vm.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -39,6 +40,10 @@ Lock g_reclaim_lock;
 
 constexpr uint64_t kMaxPages = (kGuestHiMax - kGuestLo) / kPage;
 uint64_t g_bits[kMaxPages / 64];  // 1 = used
+// One byte per 4 KiB of bitmap (512 MiB of guest addresses). A zero
+// guarantees an empty chunk. Unmaps may leave false positives until exec.
+constexpr uint64_t kChunkPages = 4096 * 8;
+uint8_t g_touched[(kMaxPages + kChunkPages - 1) / kChunkPages];
 Lock g_lock;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
@@ -62,27 +67,6 @@ bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
     else hi = mid;
   }
   return lo < n && g_ro_ranges[lo].lo < end;
-}
-
-bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
-  if (hi_addr <= lo_addr) return false;
-  uint64_t p = (lo_addr - kGuestLo) / kPage;
-  uint64_t end = (hi_addr - kGuestLo) / kPage;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
-  }
-  if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
-    ++w;
-  }
-  for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
-  if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
-  }
-  return false;
 }
 
 struct Guard {
@@ -115,9 +99,13 @@ uint64_t first_used_in_range(uint64_t p, uint64_t n) {
   return UINT64_MAX;
 }
 
-void set_range_bits(uint64_t p, uint64_t n, bool v) {
-  if (!n) return;
+bool set_range(uint64_t p, uint64_t n, bool v) {
+  if (!n) return false;
   uint64_t end = p + n;
+  if (v) {
+    for (uint64_t i = p / kChunkPages; i <= (end - 1) / kChunkPages; ++i)
+      if (!g_touched[i]) g_touched[i] = 1;
+  }
   uint64_t w = p >> 6, w_end = end >> 6;
   uint64_t delta = 0;
   auto apply = [&](uint64_t idx, uint64_t mask) {
@@ -157,21 +145,32 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
     if (v) g_used_pages.fetch_add(delta, std::memory_order_relaxed);
     else g_used_pages.fetch_sub(delta, std::memory_order_relaxed);
   }
+  return delta != 0;
 }
 
-void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
+// On exec, avoid faulting in and scanning the whole 92/188 GiB address
+// space's bitmap in every forked child. Report whether the gap needs a
+// new PROT_NONE mapping in the same pass that removes the old entries.
+bool clear_gap(uint64_t lo, uint64_t hi) {
+  bool used = false;
+  uint64_t p = (lo - kGuestLo) / kPage;
+  const uint64_t end = (hi - kGuestLo) / kPage;
+  while (p < end) {
+    const uint64_t i = p / kChunkPages;
+    const uint64_t next = std::min(end, (i + 1) * kChunkPages);
+    if (g_touched[i]) used |= set_range(p, next - p, false);
+    p = next;
+  }
+  return used;
+}
 
 // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 // keeping the nesting range's bitmap pages untouched and shared across forks.
-void clear_outside_nesting(uint64_t lo, uint64_t hi) {
-  if (lo < kNestingStart) {
-    uint64_t end = hi < kNestingStart ? hi : kNestingStart;
-    set_range((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
-  }
-  if (hi > kNestingEnd) {
-    uint64_t start = lo > kNestingEnd ? lo : kNestingEnd;
-    set_range((start - kGuestLo) / kPage, (hi - start) / kPage, false);
-  }
+bool clear_outside_nesting(uint64_t lo, uint64_t hi) {
+  bool used = lo < kNestingEnd && hi > kNestingStart;
+  if (lo < kNestingStart) used |= clear_gap(lo, std::min(hi, kNestingStart));
+  if (hi > kNestingEnd) used |= clear_gap(std::max(lo, kNestingEnd), hi);
+  return used;
 }
 
 }  // namespace
@@ -194,6 +193,7 @@ void reset() {
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
   clear_outside_nesting(kGuestLo, g_guest_hi);
+  memset(g_touched, 0, sizeof g_touched);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -206,23 +206,17 @@ void reset() {
 void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
   uint64_t cur = kGuestLo;
-  for (int i = 0; i < nkept; ++i) {
-    if (kept[i].lo > cur) {
-      if (any_used(cur, kept[i].lo)) {
-        mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-      }
-      clear_outside_nesting(cur, kept[i].lo);
-    }
-    if (kept[i].hi > cur) cur = kept[i].hi;
-  }
-  if (cur < g_guest_hi) {
-    if (any_used(cur, g_guest_hi)) {
-      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
+  for (int i = 0; i <= nkept; ++i) {
+    const uint64_t end = i < nkept ? kept[i].lo : g_guest_hi;
+    if (end > cur && clear_outside_nesting(cur, end)) {
+      mmap(reinterpret_cast<void*>(cur), end - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
-    clear_outside_nesting(cur, g_guest_hi);
+    if (i < nkept && kept[i].hi > cur) cur = kept[i].hi;
   }
+  // Rebuild from the nesting and retained ranges below, even for bits
+  // that were already set and do not contribute to g_used_pages again.
+  memset(g_touched, 0, sizeof g_touched);
   g_alloc_cur = 0;
   g_heap_cur = 0;
   new (&g_lock) Lock();

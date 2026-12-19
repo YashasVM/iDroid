@@ -78,4 +78,39 @@ static void check_macho_header() {
   printf("Mach-O headers: 1 pread each for executable and dyld, short reads and fat32/64 selection ok\n");
 }
 
-int main() { check_macho_header(); }
+static void check_cache_prefix() {
+  using namespace idroid::loader;
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "cache-prefix", 1));
+  if (fd < 0) std::abort();
+  uint8_t data[4096 + 32] = {};
+  memcpy(data, "dyld_v1", 7);
+  const uint32_t off = 4096 - 64;
+  memcpy(data + 0x10, &off, 4);
+  for (unsigned i = 0; i < 3; ++i) {
+    const uint64_t addr = 0x180000000ull + 0x4000 * i;
+    memcpy(data + off + i * 32, &addr, 8);
+  }
+  if (pwrite(fd, data, sizeof data, 0) != sizeof data) std::abort();
+  CachePrefix prefix;
+  CacheMapping m;
+  header_reads = probe_limit = 0;
+  assert(prefix.read_header(fd));
+  assert(prefix.mapping(fd, 0, m) && m.addr == 0x180000000ull);
+  assert(prefix.mapping(fd, 1, m) && m.addr == 0x180004000ull && header_reads == 1);
+  assert(prefix.mapping(fd, 2, m) && m.addr == 0x180008000ull && header_reads == 2);
+  assert(!prefix.mapping(fd, 3, m));
+  assert(!prefix.mapping(fd, 1u << 27, m));  // byte offset must not wrap at 4 GiB
+  header_reads = 0;
+  probe_limit = off + 8;
+  assert(prefix.read_header(fd) && prefix.mapping(fd, 0, m) && header_reads == 2);
+  header_reads = 0;
+  probe_limit = 511;
+  assert(!prefix.read_header(fd));
+  close(fd);
+  puts("cache mappings: one read inside prefix, short reads and overflow ok");
+}
+
+int main() {
+  check_macho_header();
+  check_cache_prefix();
+}

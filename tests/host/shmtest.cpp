@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../../kernel/shm.h"
+#include "../../kernel/threads.h"
 
 namespace idroid {
 void logf(const char* fmt, ...) {
@@ -88,6 +89,32 @@ static void check_tail_non_resident(const void* p, size_t n, const char* what) {
 
 int main() {
   shm::init();
+
+  // A wake before wait must not surrender a constrained workqueue slot.
+  std::atomic<uint32_t> word{1};
+  static int blocking;
+  threads::t_constrained_worker = true;
+  threads::g_blocking_enter = [](bool*) { ++blocking; };
+  bool interrupted = true;
+  check(shm::wait(&word, 0, 0, &interrupted) && !interrupted && !blocking,
+        "already changed futex avoids blocking");
+  check(!shm::wait(&word, 1, 0, &interrupted) && !interrupted && blocking == 1,
+        "unchanged futex still enters the timed wait");
+  threads::t_constrained_worker = false;
+  threads::g_blocking_enter = nullptr;
+
+  // Test both sides of every size class boundary, including the 16-byte header.
+  bool classes = true;
+  for (size_t size = 32; size <= 1u << 20; size *= 2) {
+    void* p = shm::alloc(size - 16);
+    shm::free(p);
+    void* larger = shm::alloc(size - 15);
+    void* same = shm::alloc(size - 17);
+    classes &= larger != p && same == p;
+    shm::free(larger);
+    shm::free(same);
+  }
+  check(classes, "exact-fit blocks remain in the smaller class");
 
   // 1. Small/medium reused blocks zero all requested bytes after dirty free (via alloc & alloc_raw).
   for (size_t n : {size_t{1}, size_t{17}, size_t{4096}, size_t{65536}, size_t{524288}}) {

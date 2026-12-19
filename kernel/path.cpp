@@ -47,14 +47,6 @@ void pop(char* p, size_t* len) {
   p[*len] = 0;
 }
 
-bool to_host(const char* guest, char* host) {
-  size_t n = strlen(guest);
-  if (g_root_len + n + 1 > kMax) return false;
-  memcpy(host, g_root, g_root_len);
-  memcpy(host + g_root_len, guest, n + 1);
-  return true;
-}
-
 constexpr size_t kSysCacheSlots = 1024;
 struct alignas(64) SysCacheSlot {
   std::atomic_flag busy{};
@@ -163,9 +155,10 @@ const char* process_cwd() { return g_cwd; }
 
 int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
-  if (int e = resolve(guest, true, host, resolved)) return e;
   struct stat st;
-  if (stat(host, &st) != 0) return darwin::err(errno);
+  bool have_st;
+  if (int e = resolve_stat(guest, true, host, &st, &have_st, nullptr, resolved)) return e;
+  if (!have_st && stat(host, &st) != 0) return darwin::err(errno);
   if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
   if (thread) t_cwd = resolved;
   else strcpy(g_cwd, resolved);
@@ -186,12 +179,16 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
                         struct stat* st_out, bool* have_st) {
   if (have_st) *have_st = false;
   if (!guest) return darwin::EFAULT_;
-  // pending: the rest of the path still to walk; out: the resolved guest prefix.
-  char pending[kMax], out[kMax], link[kMax], tmp[kMax];
-  size_t plen = strlen(guest);
+  // Build the guest prefix directly behind the root. Each lstat/readlink
+  // can use the same string, even after a symlink rewrites the pending path.
+  // Keep space for a full guest path: /dev names drop the root at the end.
+  char pending[kMax], link[kMax], tmp[2 * kMax];
+  size_t plen = strnlen(guest, kMax);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
+  memcpy(tmp, g_root, g_root_len);
+  char* out = tmp + g_root_len;
   // "/.nofollow/" (XNU vfs_lookup.c lookup_check_for_resolve_prefix) strips the prefix
   // and sets CN_NOFOLLOW_ANY: any symlink encountered during traversal fails with ELOOP
   // (including the final component when follow_last is true), while calls that do not
@@ -205,7 +202,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     prefixed = true;
   }
   size_t olen;
-  if (guest[0] == '/') {
+  if (pending[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
   } else {
     const char* b = base ? base : cwd();
@@ -226,7 +223,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     // "." and ".." are entries of a directory: what they follow has to be one. A file
     // before them is ENOTDIR, as XNU's namei answers, and one that is not there ENOENT.
     if ((n == 1 && pending[pos] == '.') || (n == 2 && pending[pos] == '.' && pending[pos + 1] == '.')) {
-      if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
+      if (g_root_len + olen >= kMax) return darwin::ENAMETOOLONG_;
       struct stat st;
       if (lstat(tmp, &st) != 0) return darwin::err(errno);
       if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
@@ -255,7 +252,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
         }
       }
     }
-    if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
+    if (g_root_len + olen >= kMax) return darwin::ENAMETOOLONG_;
     struct stat st;
     if (lstat(tmp, &st) != 0) continue;
     if (!S_ISLNK(st.st_mode)) {
@@ -310,7 +307,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     memcpy(host_out, out, olen + 1);
     return 0;
   }
-  if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
+  if (g_root_len + olen >= kMax) return darwin::ENAMETOOLONG_;
+  memcpy(host_out, tmp, g_root_len + olen + 1);
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
 }
@@ -322,8 +320,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 }
 
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base) {
-  return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
+                 bool* have_st, const char* base, char* guest_out, bool no_link_anywhere) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, no_link_anywhere, st_out, have_st);
 }
 
 namespace {

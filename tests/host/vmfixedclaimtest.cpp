@@ -84,6 +84,32 @@ static void check(bool ok, const char* what) {
   if (!ok) ++failures;
 }
 
+static void test_sparse_reset() {
+  constexpr uint64_t page = vm::kPage;
+  constexpr uint64_t edge = vm::kGuestLo + (512ull << 20);
+  const uint64_t high = vm::guest_hi() - page;
+  vm::mark(edge - 2 * page, 4 * page, true);
+  vm::mark(high, page, true);
+  vm::mark(vm::kNestingStart - page, page, true);
+  vm::mark(vm::kNestingEnd, page, true);
+  const vm::Range kept[] = {{edge - page, edge + page}, {high, high + page}};
+  vm::reset_keeping(kept, 2);
+  check(vm::mapped_bytes() == 3 * page && !vm::is_free(edge - page, page) &&
+            !vm::is_free(edge, page) && !vm::is_free(high, page),
+        "exec keeps mappings across bitmap boundaries and at the top of the guest");
+  check(vm::is_free(edge - 2 * page, page) && vm::is_free(edge + page, page) &&
+            vm::is_free(vm::kNestingStart - page, page) && vm::is_free(vm::kNestingEnd, page) &&
+            !vm::is_free(vm::kNestingStart, page),
+        "exec clears gaps on both sides of kept mappings and the nesting range");
+  vm::reset_keeping(kept, 1);
+  check(vm::mapped_bytes() == 2 * page && vm::is_free(high, page),
+        "a second exec can discard a previously kept mapping");
+  vm::reset();
+  check(!vm::mapped_bytes() && vm::is_free(edge - page, 2 * page) &&
+            !vm::is_free(vm::kNestingEnd - page, page),
+        "full reset clears retained mappings and keeps the nesting range reserved");
+}
+
 static void test_claim_if_free_unit() {
   uint64_t base = vm::allocate(3 * vm::kPage, vm::kAllocHint);
   check(base != 0, "allocate 3-page test range");
@@ -267,6 +293,7 @@ static void test_mono_trampoline_stress() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   vm::reserve_all();
+  test_sparse_reset();
   test_claim_if_free_unit();
   test_deterministic_fixed_claim_toctou();
   test_concurrent_fixed_exclusivity();

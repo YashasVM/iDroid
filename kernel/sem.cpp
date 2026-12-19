@@ -28,7 +28,9 @@ int trywait(std::atomic<uint32_t>* value) {
 
 void post(std::atomic<uint32_t>* value) {
   value->fetch_add(1);
-  shm::futex_wake_all(value);
+  // One token per post. Wake even when the previous count was nonzero:
+  // the previous post's waiter may not have run yet.
+  shm::futex_wake_one(value);
 }
 
 }  // namespace idroid::sem

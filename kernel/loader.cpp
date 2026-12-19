@@ -133,21 +133,45 @@ int to_host_prot(uint32_t p) {
   return r;
 }
 
+// The mapping table normally follows the header on the same page. Read
+// both together, but allow larger/future headers and short initial reads.
+struct CachePrefix {
+  uint8_t bytes[4096];
+  size_t have;
+
+  bool read_header(int fd) {
+    const ssize_t n = pread(fd, bytes, sizeof bytes, 0);
+    if (n < 0x200 || memcmp(bytes, "dyld_v1", 7)) return false;
+    have = static_cast<size_t>(n);
+    return true;
+  }
+
+  bool mapping(int fd, uint32_t index, CacheMapping& cm) const {
+    uint8_t buf[32];
+    const uint64_t off = rd<uint32_t>(bytes + 0x10) + uint64_t{index} * sizeof buf;
+    const uint8_t* m = buf;
+    if (off + sizeof buf <= have) m = bytes + off;
+    else if (pread(fd, buf, sizeof buf, static_cast<off_t>(off)) != sizeof buf) return false;
+    cm = {rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
+          rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
+    return true;
+  }
+};
+
 void map_cache_file(const char* host_path, bool first) {
   int fd = open(host_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) fatal("open %s: %s", host_path, strerror(errno));
-  uint8_t hdr[0x200];
-  if (pread(fd, hdr, sizeof hdr, 0) != sizeof hdr || memcmp(hdr, "dyld_v1", 7) != 0) {
+  CachePrefix prefix;
+  if (!prefix.read_header(fd)) {
     close(fd);
     return;
   }
   int wr_file_idx = -1;
-  uint32_t moff = rd<uint32_t>(hdr + 0x10), mcount = rd<uint32_t>(hdr + 0x14);
+  const uint8_t* hdr = prefix.bytes;
+  const uint32_t mcount = rd<uint32_t>(hdr + 0x14);
   for (uint32_t i = 0; i < mcount; ++i) {
-    uint8_t m[32];
-    if (pread(fd, m, sizeof m, moff + i * 32) != sizeof m) fatal("short read %s", host_path);
-    CacheMapping cm{rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
-                    rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
+    CacheMapping cm;
+    if (!prefix.mapping(fd, i, cm)) fatal("short read %s", host_path);
     if (!vm::range_in_guest(cm.addr, cm.size)) fatal("cache mapping %#llx outside the guest", (unsigned long long)cm.addr);
     // __TPRO_CONST and __DATA_CONST start read-only; dyld makes them writable with
     // mprotect when it must. TPRO hardware is not there: dyld is told so (no
@@ -1044,19 +1068,19 @@ static bool read_macho_header(int fd, const char* guest_path, uint64_t& base, ui
     if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
       bool wide = magic == 0xCAFEBABF;
       uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
-      std::vector<uint8_t> arch(entsize);
+      uint8_t arch[32];
       bool found = false;
       // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
       // usable arm64 slice as a fallback while looking for the native arm64e one.
       const uint64_t file_size = limit;
       for (uint32_t i = 0; i < n; ++i) {
-        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
+        if (pread(fd, arch, entsize, 8 + static_cast<off_t>(i) * entsize) !=
             static_cast<ssize_t>(entsize))
           break;
-        if (be32(arch.data()) != 0x0100000C) continue;
-        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
-        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+        if (be32(arch) != 0x0100000C) continue;
+        uint64_t off = wide ? be64(arch + 8) : be32(arch + 8);
+        uint64_t size = wide ? be64(arch + 16) : be32(arch + 12);
+        bool arm64e = (be32(arch + 4) & 0x00ffffff) == 2;
         if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
           base = off;
           limit = size;

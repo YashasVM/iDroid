@@ -119,7 +119,7 @@ static_assert(sizeof(SetLink) <= 64);
 struct Port {
   // Preserved atomically across port slot reuse: a thread waking from shm::wait(&seq)
   // may still touch seq/waiters after this slot is recycled; gen distinguishes slot reuse.
-  std::atomic<uint32_t> seq;      // bumped on every arrival (shared futex)
+  std::atomic<uint32_t> seq;      // changed to wake registered waiters (shared futex)
   std::atomic<uint32_t> waiters;  // receivers and semaphore waiters on &seq
   std::atomic<uint32_t> send_seq;      // bumped when queue space frees or port dies (shared futex)
   std::atomic<uint32_t> send_waiters;  // senders blocked waiting for queue space on &send_seq
@@ -339,9 +339,13 @@ struct IpcHold {
     g_gone_handles = &handles;
   }
   ~IpcHold() {
-    shm::QuiesceGuard deferred;
     g_wakes = nullptr;
     g_gone_handles = nullptr;
+    if (!batch.n && !handles.n) {
+      g->lock.unlock();
+      return;
+    }
+    shm::QuiesceGuard deferred;
     g->lock.unlock();
     batch.flush();
     handles.flush();
@@ -661,9 +665,12 @@ void free_name_in(int t, uint32_t name) {
 }
 void free_name(uint32_t name) { free_name_in(g_task, name); }
 
+// Waiters sample the sequence and register under g->lock, the same lock
+// held by each waker. Only deregistration can race this check. There is
+// no sequence to invalidate until somebody has registered.
 void wake_watch(Task& t) {
-  t.events.fetch_add(1, std::memory_order_release);
   if (t.waiters.load(std::memory_order_relaxed) > 0) {
+    t.events.fetch_add(1, std::memory_order_release);
     if (g_wakes) g_wakes->push(&t.events);
     else shm::futex_wake_all(&t.events);
   }
@@ -708,8 +715,8 @@ void hook_on_arrival(Port& p, uint32_t id, int t, uint32_t name) {
 // Threads blocked receiving on port `id` look again (its hook is not told).
 void wake_receivers(uint32_t id, bool all = true) {
   Port& p = g->ports[id];
-  p.seq.fetch_add(1, std::memory_order_release);
   if (p.waiters.load(std::memory_order_relaxed) > 0) {
+    p.seq.fetch_add(1, std::memory_order_release);
     if (g_wakes) g_wakes->push(&p.seq, all);
     else if (all) shm::futex_wake_all(&p.seq);
     else shm::futex_wake_one(&p.seq);
@@ -724,8 +731,8 @@ void wake(uint32_t id, bool all = true) {
 // Threads blocked sending to a full port `id` look again when space opens or the port dies.
 void wake_senders(uint32_t id) {
   Port& p = g->ports[id];
-  p.send_seq.fetch_add(1, std::memory_order_release);
   if (p.send_waiters.load(std::memory_order_relaxed) > 0) {
+    p.send_seq.fetch_add(1, std::memory_order_release);
     if (g_wakes) g_wakes->push(&p.send_seq, true);
     else shm::futex_wake_all(&p.send_seq);
   }
@@ -1506,10 +1513,11 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     m->sender_asid = 100000;
   } else {
     m->sender_pid = g->tasks[g_task].pid;
-    m->sender_uid = proc::cred().euid;
-    m->sender_gid = proc::cred().egid;
-    m->sender_ruid = proc::cred().ruid;
-    m->sender_rgid = proc::cred().rgid;
+    const auto& cred = proc::cred();
+    m->sender_uid = cred.euid;
+    m->sender_gid = cred.egid;
+    m->sender_ruid = cred.ruid;
+    m->sender_rgid = cred.rgid;
     m->sender_asid = proc::asid();
     m->sender_auid = trap::audit_auid_of(m->sender_asid);
   }
@@ -2811,7 +2819,7 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
     return static_cast<int64_t>(t.tv_sec) * 1000000000ll + t.tv_nsec;
   };
   int64_t deadline = 0;
-  if (timeout_ns >= 0) {
+  if (timeout_ns > 0) {
     int64_t t = now();
     deadline = timeout_ns > INT64_MAX - t ? INT64_MAX : t + timeout_ns;
   }
@@ -2855,7 +2863,7 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
       }
       if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
       if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
-      if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
+      if (timeout_ns == 0 || (timeout_ns > 0 && (left = deadline - now()) <= 0)) return 49;
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
