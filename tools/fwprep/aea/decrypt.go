@@ -237,6 +237,8 @@ type decryptSegment struct {
 
 type segmentDecoder struct {
 	data, decoded, scratch []byte
+	zlibInput              bytes.Reader
+	zr                     io.ReadCloser
 }
 
 type decryptedSegment struct {
@@ -310,16 +312,24 @@ func (d *segmentDecoder) decrypt(r io.ReaderAt, job decryptSegment, compression 
 				return nil, fmt.Errorf("invalid LZMA segment %d size or checksum", job.index)
 			}
 		case ZLIB:
-			zr, err := zlib.NewReader(bytes.NewReader(data))
+			// The decoder belongs to one worker at a time. Reuse its inflate
+			// window across segments, including after a failed read.
+			d.zlibInput.Reset(data)
+			var err error
+			if d.zr == nil {
+				d.zr, err = zlib.NewReader(&d.zlibInput)
+			} else {
+				err = d.zr.(zlib.Resetter).Reset(&d.zlibInput, nil)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("failed to create zlib reader: %w", err)
 			}
-			defer zr.Close()
-			if _, err := io.ReadFull(zr, plain); err != nil {
+			defer d.zr.Close()
+			if _, err := io.ReadFull(d.zr, plain); err != nil {
 				return nil, fmt.Errorf("failed to read zlib decompressed data: %w", err)
 			}
 			var extra [1]byte
-			if n, err := zr.Read(extra[:]); n != 0 || err != io.EOF {
+			if n, err := d.zr.Read(extra[:]); n != 0 || err != io.EOF {
 				return nil, fmt.Errorf("invalid zlib segment %d size or checksum", job.index)
 			}
 		default:

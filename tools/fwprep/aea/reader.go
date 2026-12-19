@@ -55,13 +55,14 @@ func NewReader(source io.ReaderAt, size int64, key []byte, cacheBytes int) (*Rea
 	if err != nil {
 		return nil, err
 	}
-	if (root.FileSize+uint64(root.SegmentSize)-1)/uint64(root.SegmentSize) > maxIndexedSegments {
+	count := (root.FileSize + uint64(root.SegmentSize) - 1) / uint64(root.SegmentSize)
+	if count > maxIndexedSegments {
 		return nil, fmt.Errorf("AEA segment index exceeds limit")
 	}
 	if cacheBytes <= 0 {
 		cacheBytes = decryptMemoryBudget
 	}
-	r := &Reader{source: source, root: root, inflight: map[int]*pending{}}
+	r := &Reader{source: source, root: root, inflight: map[int]*pending{}, segments: make([]decryptSegment, 0, count)}
 	r.decoders.New = func() any { return new(segmentDecoder) }
 	r.capacity = max(1, cacheBytes/int(root.SegmentSize))
 	r.cache, err = simplelru.NewLRU[int, *pending](r.capacity, nil)

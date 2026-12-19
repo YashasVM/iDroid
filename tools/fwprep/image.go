@@ -26,7 +26,7 @@ import (
 // image is an APFS image open for reading: a plain one, an AEA archive of one
 // (decrypted as it is read with the key from Apple's key server), or an APFS-backed
 // UDIF disk image (.dmg; HFS+ images are not read). Its source allows concurrent
-// reads; an apfs.Reader does not, so each goroutine takes one of its own.
+// reads. Each worker forks the walker's APFS reader before traversal starts.
 type image struct {
 	path   string
 	file   *os.File
@@ -34,8 +34,8 @@ type image struct {
 	size   int64
 }
 
-// workers is how many files are unpacked at once: one a processor.
-var workers = runtime.NumCPU()
+// Respect the runtime's CPU limit, including restricted host builds.
+var workers = runtime.GOMAXPROCS(0)
 
 func openImage(path string) (*image, error) {
 	f, err := os.Open(path)
@@ -281,15 +281,13 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 			close(stop)
 		})
 	}
-	for i := 0; i < workers; i++ {
+	// Forking shares the validated block cache without rereading the APFS
+	// checkpoints or keeping another 4096 metadata blocks per worker.
+	for range workers {
+		r := walker.Fork()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := img.reader()
-			if err != nil {
-				fail(err)
-				return
-			}
 			buf := make([]byte, 1<<20)
 			for job := range e.jobs {
 				select {

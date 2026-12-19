@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Local changes to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
-# Reuse parsed APFS nodes, inflate whole zlib chunks into the caller's buffer, and
+# Share validated nodes across workers, inflate whole zlib chunks into the caller's buffer, and
 # hash a sealed tree's nodes as its integrity metadata says (SHA-256 or SHA3-256).
 
 --- a/reader.go
@@ -17,13 +17,25 @@
 @@ -14,0 +22,2 @@
 +	"sync"
 +	"unsafe"
-@@ -89 +98,2 @@
+@@ -81,0 +91,6 @@
++	// Private to this reader. Keep the upper levels of the tree off the
++	// shared LRU's lock on consecutive searches.
++	hot [64]struct {
++		address uint64
++		block   *readerBlock
++	}
+@@ -89 +104,2 @@
 -	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
 +	sealed      bool                           // the volume sets APFS_INCOMPAT_SEALED_VOLUME
 +	sum         func([]byte) [sha256.Size]byte // a sealed tree's hash of a node
-@@ -97,0 +108 @@
-+	node        *readerNode
-@@ -214,0 +226,7 @@
+@@ -97,0 +114,3 @@
++	parse       sync.Once
++	node        readerNode
++	parseErr    error
+@@ -101 +120 @@
+-	summed      bool
++	hash        sync.Once
+@@ -214,0 +234,7 @@
 +	r.sum = sha256.Sum256
 +	// A seal without integrity metadata has the first hash there was.
 +	if meta := le.Uint64(volume[1024:]); r.sealed && meta != 0 {
@@ -31,7 +43,7 @@
 +			return nil, err
 +		}
 +	}
-@@ -221,0 +240,32 @@
+@@ -221,0 +248,32 @@
 +// The hashes a seal names (im_hash_type of integrity_meta_phys_t), each of 32
 +// bytes: SHA-256, and SHA3-256 as the iPhone19,4 images of iOS 27.2.1 have it.
 +const (
@@ -64,43 +76,57 @@
 +	}
 +}
 +
-@@ -247,2 +297,2 @@
+@@ -247,2 +305,2 @@
 -// must match its SHA-256.
 -func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 +// must match the seal's hash of it.
 +func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
-@@ -255 +305 @@
+@@ -254,3 +312 @@
+-		if !block.summed {
 -			block.sum, block.summed = sha256.Sum256(block.data), true
-+			block.sum, block.summed = r.sum(block.data), true
-@@ -261 +311 @@
+-		}
++		block.hash.Do(func() { block.sum = r.sum(block.data) })
+@@ -261 +317 @@
 -	return block.data, nil
 +	return block, nil
-@@ -289,0 +340,12 @@
-+// Hold the parsed records for the lifetime of the validated block.
-+func (b *readerBlock) parseNode() (readerNode, error) {
-+	if b.node != nil {
-+		return *b.node, nil
+@@ -271 +327,6 @@
+-	block, cached := r.cache.Get(address)
++	slot := &r.hot[address%uint64(len(r.hot))]
++	block := slot.block
++	cached := block != nil && slot.address == address
++	if !cached {
++		block, cached = r.cache.Get(address)
 +	}
-+	n, err := parseReaderNode(b.data)
-+	if err == nil {
-+		b.node = &n
-+	}
-+	return n, err
+@@ -286,0 +348 @@
++	slot.address, slot.block = address, block
+@@ -289,0 +352,14 @@
++// Fork makes a reader for a second worker on the same immutable image.
++// Fork before starting the workers. Only the synchronized LRU and its
++// immutable blocks (with lazy parse and hash) are shared.
++func (r *Reader) Fork() *Reader {
++	worker := *r
++	return &worker
 +}
 +
-@@ -350 +412 @@
++// Hold the parsed records for the lifetime of the validated block.
++func (b *readerBlock) parseNode() (readerNode, error) {
++	b.parse.Do(func() { b.node, b.parseErr = parseReaderNode(b.data) })
++	return b.node, b.parseErr
++}
++
+@@ -350 +426 @@
 -		data, err := r.block(root)
 +		block, err := r.load(root, false)
-@@ -354 +416 @@
+@@ -354 +430 @@
 -		node, err := parseReaderNode(data)
 +		node, err := block.parseNode()
-@@ -401 +463 @@
+@@ -401 +477 @@
 -	data, err := r.treeBlock(address, hash)
 +	block, err := r.treeBlock(address, hash)
-@@ -405 +467 @@
+@@ -405 +481 @@
 -	node, err := parseReaderNode(data)
 +	node, err := block.parseNode()
-@@ -1044,0 +1107,27 @@
+@@ -1044,0 +1121,27 @@
 +// zlibResourceChunks bounds each encoded length at readerChunkSize + 1.
 +var encodedPool = sync.Pool{New: func() any { return new([readerChunkSize + 1]byte) }}
 +
@@ -128,7 +154,7 @@
 +	return nil
 +}
 +
-@@ -1054 +1143,13 @@
+@@ -1054 +1157,13 @@
 -		data, err := r.chunk(int(off / readerChunkSize))
 +		// Sequential extraction consumes each whole chunk once. Inflate it
 +		// into the caller's buffer instead of allocating and caching a copy.
@@ -145,7 +171,56 @@
 +		data, err := r.chunk(index)
 --- a/reader_test.go
 +++ b/reader_test.go
-@@ -672,0 +673,15 @@
+@@ -11,0 +12 @@
++	"sync"
+@@ -348,0 +350,46 @@
++func TestReaderFork(t *testing.T) {
++	r := openTestReader(t, rangedFixture())
++	// Share a header-less leaf before its first parse and hash.
++	if _, err := r.treeBlock(7, nil); err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	for range 8 {
++		worker := r.Fork()
++		wg.Go(func() {
++			if _, err := worker.block(7); err == nil {
++				t.Error("accepted a header-less block as checksummed")
++			}
++			entries, err := worker.ReadDirID(types.ROOT_DIR_INO_NUM)
++			if err != nil || len(entries) != 3 {
++				t.Errorf("read directory: %v, %v", entries, err)
++			}
++			if _, err := worker.treeBlock(7, make([]byte, 32)); err == nil {
++				t.Error("accepted an incorrect parent hash")
++			}
++		})
++	}
++	wg.Wait()
++}
++
++func BenchmarkReaderWorkers(b *testing.B) {
++	image := rangedFixture()
++	for _, mode := range []string{"open", "fork"} {
++		b.Run(mode, func(b *testing.B) {
++			root := openTestReader(b, image)
++			b.ReportAllocs()
++			for b.Loop() {
++				var worker *Reader
++				if mode == "open" {
++					worker = openTestReader(b, image)
++				} else {
++					worker = root.Fork()
++				}
++				if _, err := worker.ReadDirID(types.ROOT_DIR_INO_NUM); err != nil {
++					b.Fatal(err)
++				}
++			}
++		})
++	}
++}
++
+@@ -672,0 +720,15 @@
 +	// Read full chunks into a single destination, including the short final one.
 +	whole := make([]byte, file.Size)
 +	want := bytes.Join([][]byte{plain, stored[1:], []byte("END")}, nil)

@@ -17,7 +17,7 @@ import (
 
 // A one-segment cache forces reuse between stored and compressed segments.
 // Include a short final segment to exercise changes of buffer size.
-func testReader(t *testing.T) (*Reader, []byte) {
+func testReader(t testing.TB) (*Reader, []byte) {
 	t.Helper()
 	const size = 4096
 	r := &Reader{capacity: 1, inflight: make(map[int]*pending)}
@@ -64,6 +64,36 @@ func testReader(t *testing.T) (*Reader, []byte) {
 	r.root.FileSize = uint64(len(plain))
 	r.source = bytes.NewReader(archive)
 	return r, plain
+}
+
+func TestZlibDecoderReuse(t *testing.T) {
+	r, want := testReader(t)
+	var d segmentDecoder
+	for _, delta := range []int{0, -1, 0, 1, 0} {
+		job := r.segments[1]
+		job.header.DecompressedSize = uint32(int(r.root.SegmentSize) + delta)
+		got, err := d.decrypt(r.source, job, ZLIB, None)
+		if delta != 0 {
+			if err == nil {
+				t.Fatalf("accepted zlib output size mismatch %+d", delta)
+			}
+		} else if err != nil || !bytes.Equal(got, want[job.output:job.output+int64(r.root.SegmentSize)]) {
+			t.Fatalf("could not reuse zlib decoder: %v", err)
+		}
+	}
+}
+
+func BenchmarkZlibSegment(b *testing.B) {
+	r, _ := testReader(b)
+	job := r.segments[1]
+	var d segmentDecoder
+	b.SetBytes(int64(job.header.DecompressedSize))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.decrypt(r.source, job, ZLIB, Sha256); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestReaderEviction(t *testing.T) {
