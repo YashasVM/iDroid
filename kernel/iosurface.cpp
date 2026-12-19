@@ -51,16 +51,15 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
 constexpr uint64_t kStOnGpu = kStatePage - 8;
 
 struct Surface {
-  bool used;
-  uint32_t id;
+  uint32_t id;  // zero is a free slot
   int32_t refs;  // client references in all processes (and one per port made for it)
-  Props p;
   // In the surface RAM: its state page and pixels are the `ram_len` bytes from `ram_at`.
   bool in_ram;
   // No longer a surface (find passes it by): its part of the surface RAM is not given out
   // again until the GPU's host uses it no more.
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
+  uint32_t next_ram;  // one-based slot of the next allocation in address order, zero at end
   uint64_t ram_at, ram_len;
 };
 
@@ -78,7 +77,10 @@ static_assert(sizeof(KvStripe) == 64);
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  uint32_t first_ram;
   Surface s[kMaxSurfaces];
+  // Keep the plane descriptions out of searches for an id or a gap in RAM.
+  Props props[kMaxSurfaces];
   KvStripe kv_locks[kKvLockStripes];
 };
 
@@ -459,28 +461,62 @@ bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
 }
 
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
-    if (s.used && !s.dying && s.id == id) return &s;
+  if (!id) return nullptr;
+  // Start at the preferred slot. Holes left by releases cannot terminate a search.
+  for (unsigned i = 0; i < kMaxSurfaces; ++i) {
+    auto& s = g->s[(id + i) % kMaxSurfaces];
+    if (s.id == id) return s.dying ? nullptr : &s;
+  }
   return nullptr;
 }
 
-// Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
-bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-  static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
-  taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
-  std::sort(taken.begin(), taken.end());
+// Return the link at which to insert the lowest whole-page range that fits (g->lock
+// held). Dying surfaces stay linked until both the GPU release and hole punch finish.
+uint32_t* ram_room(uint64_t len, uint64_t size, uint64_t* at) {
+  auto* link = &g->first_ram;
   uint64_t from = 0;
-  for (const auto& [start, bytes] : taken) {
-    if (start >= from && start - from >= len) break;
-    if (start + bytes > from) from = start + bytes;
+  while (*link) {
+    auto& s = g->s[*link - 1];
+    if (s.ram_at - from >= len) break;
+    from = s.ram_at + s.ram_len;
+    link = &s.next_ram;
   }
-  if (from > size || len > size - from) return false;
+  if (from > size || len > size - from) return nullptr;
   *at = from;
-  return true;
+  return link;
+}
+
+uint32_t reserve_surface(const Props& p, uint64_t ram_size, uint64_t* ram_at, bool* in_ram) {
+  shm::Hold h(g->lock);
+  uint32_t id = g->next_id++;
+  if (!id) id = g->next_id++;
+  for (unsigned i = 0; i < kMaxSurfaces; ++i) {
+    const unsigned slot = (id + i) % kMaxSurfaces;
+    auto& s = g->s[slot];
+    if (s.id) continue;
+    const uint64_t len = kStatePage + p.alloc_size;
+    auto* link = *in_ram ? ram_room(len, ram_size, ram_at) : nullptr;
+    *in_ram = link != nullptr;
+    g->props[slot] = p;
+    s = {id, 1, *in_ram, false, false, link ? *link : 0, *ram_at, len};
+    if (link) *link = slot + 1;
+    return id;
+  }
+  return 0;
+}
+
+void free_ram(Surface* surface) {
+  shm::Hold h(g->lock);
+  auto* link = &g->first_ram;
+  while (*link) {
+    auto& s = g->s[*link - 1];
+    if (&s == surface) {
+      *link = s.next_ram;
+      s.id = 0;
+      return;
+    }
+    link = &s.next_ram;
+  }
 }
 
 // This process's mapping of surface id, as it is now.
@@ -724,25 +760,27 @@ void unpin_local(uint32_t id) {
 }
 
 void drop_global(uint32_t id) {
-  bool gone = false, in_ram = false, on_gpu = false;
+  Surface* dying = nullptr;
+  bool on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
-    if (s && --s->refs <= 0) {
-      gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
-      if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+    if (!s || --s->refs > 0) return;
+    if (s->in_ram) {
+      on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
+      s->dying = true;
+      dying = s;  // the slot and range stay reserved across the unlocked work below
+    } else {
+      s->id = 0;
     }
   }
-  if (!gone) return;
   {
     char aux[path::kMax + 64];
     kv_file_of(id, aux, sizeof aux);
     unlink(aux);
   }
-  if (!in_ram) {
+  if (!dying) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
     unlink(f);
@@ -760,9 +798,7 @@ void drop_global(uint32_t id) {
   uint64_t ram_size = 0;
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
-  shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  free_ram(dying);
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -916,7 +952,7 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
     s->refs++;
-    p = s->p;
+    p = g->props[s - g->s];
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   Local l;
@@ -1231,23 +1267,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;
       }
-      uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
-      const uint64_t ram_len = kStatePage + p.alloc_size;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
-      {
-        shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
-        for (auto& s : g->s)
-          if (!s.used) {
-            id = g->next_id++;
-            if (!id) id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
-            break;
-          }
-      }
+      const uint32_t id = reserve_surface(p, ram_size, &ram_at, &in_ram);
       if (!id) {
         create_failed("surface table full", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
@@ -1493,7 +1517,7 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (!s) return false;
-    p = s->p;
+    p = g->props[s - g->s];
     s->refs++;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
