@@ -39,7 +39,7 @@ final class Kernel {
     static volatile BootStats stats;
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
-    private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile Process process;  // launchd, if this app process started it
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
@@ -105,14 +105,10 @@ final class Kernel {
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
-            if (current.wifiBridge()) {
-                final int reattachBoot;
-                synchronized (bootLock) {
-                    reattachBoot = ++generation;
-                }
-                WifiLink.start(c);
-                watchReattached(c.getApplicationContext(), reattachBoot);
-            }
+            final int reattachBoot;
+            synchronized (bootLock) { reattachBoot = ++generation; }
+            if (current.wifiBridge()) WifiLink.start(c);
+            watchReattached(c.getApplicationContext(), reattachBoot);
             return State.RUNNING;
         }
         WifiLink.stop();
@@ -234,6 +230,7 @@ final class Kernel {
             // exit to report: nothing was started.
             synchronized (boot) { boot.failed = true; }
             gpuRequired = true;
+            if (!gpu.isEmpty()) killAll();  // a services-only host was already listening
             Log.e(TAG, "the GPU cannot draw for " + device.system + " (files/gpu-host.log): not started");
             return State.FAILED;
         }
@@ -325,7 +322,7 @@ final class Kernel {
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
-            closeVideo();
+            killAll();  // launch failed after starting the video and GPU services
             return launchFailed(c, boot, "cannot start ikernel", e);
         }
     }
@@ -377,23 +374,6 @@ final class Kernel {
     /** The boot this is: a watcher reports only while its own is still the latest. */
     static int generation() {
         return generation;
-    }
-
-    /** Reports on a boot that ended, unless a later one has begun meanwhile. */
-    static void report(int boot, Runnable report) {
-        synchronized (bootLock) {  // a boot cannot begin between the check and the report
-            if (boot == generation) report.run();
-        }
-    }
-
-    /**
-     * Whether the system this app process started has ended: its first process, the one that
-     * runs launchd. False while it runs, and when this process did not start it (a system
-     * booted earlier, by another app process, still runs: boot found its panel).
-     */
-    static boolean ended() {
-        Process p = process;  // one read: a device switch clears the field meanwhile
-        return p != null && !p.isAlive();
     }
 
     /**
@@ -461,6 +441,7 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        synchronized (bootLock) { ++generation; }
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
@@ -478,7 +459,6 @@ final class Kernel {
     }
 
     static synchronized void offline(Context c) throws IOException {
-        synchronized (bootLock) { ++generation; }
         switchTo(c, Device.PHONE);
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
@@ -653,10 +633,11 @@ final class Kernel {
         }
     }
 
-    /** What the activity on screen does when iOS ends itself (MainActivity). */
+    enum End { HALT, RESTART, FAILED }
+
+    /** Called off the main thread after disposing of the guest's resources. */
     interface EndListener {
-        /** Called on no particular thread; the system is off and, for a restart, not yet booted. */
-        void onEnd(boolean restart);
+        void onEnd(End reason, int generation);
     }
 
     /** The activity on screen's, or null: then a restart boots here, and the next start shows it. */
@@ -670,16 +651,9 @@ final class Kernel {
         return status == 0 || status == HALT_STATUS || status == RESTART_STATUS;
     }
 
-    /**
-     * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
-     * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
-     * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
-     * the latest, under the lock a boot and a watcher's report share, its end is taken as
-     * intended: the marker is consumed, the boot's generation moves on (so the boot watcher
-     * does not report it as a failure), and the system is shut down. Then the activity on
-     * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
-     * links (new ports) for a restart.
-     */
+    // A single wait for launchd covers both early boot failures and later crashes.
+    // Read the marker and clean up under the same lock as boot(): an old watcher
+    // must never kill the next guest between accepting an exit and shutting down.
     private static void watchEnd(Context c, Process p, File ended, int boot) {
         Thread t = new Thread(() -> {
             try {
@@ -687,56 +661,38 @@ final class Kernel {
             } catch (InterruptedException e) {
                 return;
             }
+            End reason;
+            int finished;
+            EndListener listener;
             synchronized (Kernel.class) {
-                if (process != p) return;  // an old watcher must not stop a newer boot's listener
-                closeVideo();  // includes an unexpected exit, with no reboot marker
-            }
-            boolean restart;
-            boolean unexpectedExit = false;
-            boolean staleReattachedExit = false;
-            synchronized (bootLock) {
-                if (boot != generation) {  // a later boot or reattach owns the screen
-                    staleReattachedExit = true;
-                    restart = false;
+                if (process != p || boot != generation) return;
+                String how = null;
+                try {
+                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                            java.nio.charset.StandardCharsets.US_ASCII).trim();
+                } catch (IOException ignored) { }  // fall back to launchd's exit status
+                ended.delete();
+                int status = p.exitValue();
+                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) reason = End.RESTART;
+                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) reason = End.HALT;
+                else reason = End.FAILED;
+                if (reason == End.FAILED) {
+                    // Retain the dead process handle and stats for diagnostics. A
+                    // surviving child must not be mistaken for a guest on resume.
+                    BackgroundService.stop();
+                    WifiLink.stop();
+                    TorchLink.turnOff();
+                    killAll();
                 } else {
-                    String how = null;
-                    try {
-                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
-                                java.nio.charset.StandardCharsets.US_ASCII).trim();
-                    } catch (IOException e) {
-                        // none: the status says it, or the system ended otherwise
-                    }
-                    ended.delete();
-                    int status = p.exitValue();
-                    if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
-                    else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                    else {
-                        unexpectedExit = true;
-                        restart = false;
-                    }
-                    if (!unexpectedExit) {
-                        ++generation;  // this boot's end is no failure
-                        Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
-                    }
+                    synchronized (bootLock) { ++generation; }
+                    Log.i(TAG, "iOS ended itself: " + reason);
+                    shutdown();
                 }
+                finished = generation;
+                listener = onEnd;
             }
-            if (staleReattachedExit) {
-                boolean stillCurrentProcess;
-                synchronized (Kernel.class) {
-                    stillCurrentProcess = (process == p);
-                    if (stillCurrentProcess) process = null;
-                }
-                if (stillCurrentProcess) WifiLink.stop();
-                return;
-            }
-            if (unexpectedExit) {
-                report(boot, WifiLink::stop);
-                return;  // killed, crashed, or stopped by the app: the boot watcher's to report
-            }
-            shutdown();
-            EndListener l = onEnd;
-            if (l != null) l.onEnd(restart);
-            else if (restart) boot(c);
+            if (listener != null) listener.onEnd(reason, finished);
+            else if (reason == End.RESTART) restartAfterExit(c, finished);
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
@@ -786,9 +742,15 @@ final class Kernel {
         }
     }
 
+    static synchronized void restartAfterExit(Context c, int finished) {
+        if (generation == finished && !shuttingDown && boot(c) == State.RUNNING)
+            BackgroundService.start(c);
+    }
+
     private static void watchReattached(Context app, int boot) {
-        final long[] identity = findInitialIkernelIdentity();
         Thread t = new Thread(() -> {
+            // Don't delay the panel connection for a /proc scan on resume.
+            final long[] identity = findInitialIkernelIdentity();
             while (true) {
                 android.os.SystemClock.sleep(1000);
                 synchronized (bootLock) {
@@ -804,7 +766,9 @@ final class Kernel {
                         if (boot != generation || process != null) return;
                         ++generation;
                     }
+                    BackgroundService.stop();
                     WifiLink.stop();
+                    closeVideo();
                     return;
                 }
             }

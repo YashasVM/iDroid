@@ -139,23 +139,28 @@ final class PanelLink {
         Thread r, w;
         MotionSensors ms;
         synchronized (this) {
+            if (!running) return;
             running = false;
             inputReady = false;
+            outgoing.cancelText();
             s = socket;
             r = reader;
             w = writer;
             ms = sensors;
+            notifyAll();
         }
-        if (s != null && w != null && w.isAlive() && w != Thread.currentThread()) {
-            synchronized (this) { notifyAll(); }
-            try { w.join(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        }
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
-        }
-        if (r != null) r.interrupt();
-        if (w != null) w.interrupt();
-        if (ms != null) ms.quit();
+        if (r == null) return;  // retired before start()
+        // onStop mustn't wait for a blocked socket or sensor service. Only this
+        // retired link's writer may drain its final key/button releases.
+        new Thread(() -> {
+            if (s != null) {
+                try { w.join(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                try { s.close(); } catch (IOException ignored) { }
+            }
+            r.interrupt();
+            w.interrupt();
+            ms.quit();
+        }, "panel-close").start();
     }
 
     synchronized boolean beginInput(int generation) {
@@ -249,11 +254,11 @@ final class PanelLink {
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
-    void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
-        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
-        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
-        send(pair);
+    synchronized void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
+        if (!running || socket == null) return;
+        // packet reserves at least 48 bytes, enough for both 20-byte records.
+        packet(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0)
+                .putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
     }
 
     void tapReturn() {
@@ -407,6 +412,7 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
         int attempt = 0;
         while (running) {
             boolean notified = false;
@@ -436,7 +442,7 @@ final class PanelLink {
                     // stop() can retire this reader during a read. Don't allocate a
                     // picture for a retired link, or dispatch pixels it just finished.
                     if (!running) return;
-                    ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                    h.rewind();
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
                         if (a != power || b != rate) {
@@ -534,7 +540,7 @@ final class PanelLink {
                     // Wait before dequeue so focus loss can still cancel the text.
                     PanelOutbox.Text next = outgoing.nextText();
                     int gap = next.delayFrom(previous);
-                    if (outgoing.size() != 0 && gap != 0) {
+                    if (running && outgoing.size() != 0 && gap != 0) {
                         long delay = lastInput + gap - SystemClock.uptimeMillis();
                         if (delay > 0) {
                             wait(delay);

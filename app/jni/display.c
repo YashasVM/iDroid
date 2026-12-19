@@ -90,11 +90,14 @@ static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
-static int64_t g_frames;                      // frames the host has sent, all told
+// Java reads these snapshots while holding its input geometry lock. Don't make
+// that path wait for SurfaceFlinger or a display switch under g_lock.
+static _Atomic int64_t g_frames;
+static _Atomic uint64_t g_frame_size;  // publish both dimensions in one store
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
-static int g_layer_shown;                     // the layer's buffer has completed its first transaction
+static _Atomic int g_layer_shown;             // the layer's buffer has completed its first transaction
                                               // (since the host last hid it)
 static int g_hidden;                          // the host hid the layer until its next frame
 static uint32_t g_on_screen_seq;
@@ -436,21 +439,6 @@ static void defer_release(const struct FrameRelease* frame) {
   if (frame->fence >= 0) close(frame->fence);
 }
 
-static void on_buffer_release(void* context, int fence) {
-  struct FrameRelease* frame = context;
-  if (!frame) {
-    if (fence >= 0) close(fence);
-    return;
-  }
-  frame->fence = fence;
-  if (release_now(frame)) {
-    if (fence >= 0) close(fence);
-  } else {
-    defer_release(frame);
-  }
-  free(frame);
-}
-
 // A skipped frame or a legacy transaction already has its fence.
 static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
   const struct FrameRelease request = {.generation = generation, .seq = seq,
@@ -688,8 +676,52 @@ struct Shown {
   struct Layer* layer;  // held
 };
 
+// SurfaceFlinger can finish callbacks out of order and after a reconnect.
+// Only the submitting thread (g_lock held) claims slots. Release callbacks
+// can run inside apply(), so returning a slot must never take g_lock.
+struct Callback {
+  uint32_t bit;
+  union {
+    struct FrameRelease release;
+    struct Shown shown;
+  };
+};
+static struct Callback g_callbacks[32];
+static _Atomic uint32_t g_free_callbacks = UINT32_MAX;
+
+static struct Callback* take_callback(void) {
+  uint32_t available = atomic_load_explicit(&g_free_callbacks, memory_order_acquire);
+  if (!available) return calloc(1, sizeof(struct Callback));  // late callbacks from old surfaces
+  uint32_t bit = available & -available;
+  atomic_fetch_and_explicit(&g_free_callbacks, ~bit, memory_order_relaxed);
+  struct Callback* slot = &g_callbacks[__builtin_ctz(bit)];
+  slot->bit = bit;
+  return slot;
+}
+
+static void put_callback(struct Callback* slot) {
+  if (slot->bit) atomic_fetch_or_explicit(&g_free_callbacks, slot->bit, memory_order_release);
+  else free(slot);
+}
+
+static void on_buffer_release(void* context, int fence) {
+  struct Callback* slot = context;
+  if (!slot) {
+    if (fence >= 0) close(fence);
+    return;
+  }
+  slot->release.fence = fence;
+  if (release_now(&slot->release)) {
+    if (fence >= 0) close(fence);
+  } else {
+    defer_release(&slot->release);
+  }
+  put_callback(slot);
+}
+
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
-  struct Shown* shown = context;
+  struct Callback* slot = context;
+  struct Shown* shown = &slot->shown;
   if (shown->replaced) {
     int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
     release_frame(shown->generation, shown->replaced_seq, fence, 0);
@@ -713,7 +745,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   }
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
-  free(shown);
+  put_callback(slot);
   if (notify_shown) tell_java(g_on_layer_shown);
 }
 
@@ -804,7 +836,7 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
 // filled.
 static void cursor_look(struct CursorLook* c) {
   memset(c, 0, sizeof *c);
-  const int can_show = g_layer && g_shown && g_on_screen && g_alpha > 0 &&
+  const int can_show = g_layer && g_shown && g_on_screen && !g_hidden && g_alpha > 0 &&
                        g_cursor_visible && g_width > 0 && g_height > 0 &&
                        g_cursor_panel_w > 0 && g_cursor_panel_h > 0 &&
                        g_cursor_w > 0 && g_cursor_h > 0 &&
@@ -940,43 +972,41 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       timing.acquire = fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
       if (fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
     }
+    // Older releases need a completion for every frame's previous release
+    // fence. Newer ones need only the first visible frame and timed frames.
+    int complete = !set || !g_on_screen || g_hidden || timed;
+    struct Callback* release = set ? take_callback() : NULL;
+    struct Callback* done = complete ? take_callback() : NULL;
+    if ((set && !release) || (complete && !done)) {
+      if (release) put_callback(release);
+      if (done) put_callback(done);
+      if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
+      ASurfaceTransaction_delete(t);
+      release_frame(g_generation, seq, fence, (flags & kDisplayReleaseFences) != 0);
+      return;
+    }
     if (set) {
-      struct FrameRelease* frame = malloc(sizeof *frame);
-      *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
-                                     .forward_fence = (flags & kDisplayReleaseFences) != 0};
-      set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
-      // The first frame, or the first since the host hid the layer; and any the host asks the
-      // time of.
-      if (!g_on_screen || g_hidden || timed) {
-        struct Shown* shown = calloc(1, sizeof *shown);
-        if (shown) {
-          shown->generation = g_generation;
-          shown->seq = seq;
-          shown->timing = timing;
-          shown->timed = timed;
-          shown->layer = g_layer;
-          ++g_layer->holds;
-          ASurfaceTransaction_setOnComplete(t, shown, on_complete);
-        } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
-      }
+      release->release = (struct FrameRelease){.generation = g_generation, .seq = seq,
+                                               .forward_fence = (flags & kDisplayReleaseFences) != 0};
+      set(t, g_layer->control, buffer, fence, release, on_buffer_release);
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
-      struct Shown* shown = calloc(1, sizeof *shown);
-      shown->generation = g_generation;
-      shown->timing = timing;
-      shown->replaced = g_on_screen;
-      shown->replaced_seq = g_on_screen_seq;
-      shown->seq = seq;
-      shown->timed = timed;
-      shown->layer = g_layer;
+    }
+    if (done) {
+      done->shown = (struct Shown){.generation = g_generation, .seq = seq, .timing = timing,
+                                    .timed = timed, .layer = g_layer, .replaced = !set && g_on_screen,
+                                    .replaced_seq = g_on_screen_seq};
       ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      ASurfaceTransaction_setOnComplete(t, done, on_complete);
     }
     g_on_screen = 1;
     g_hidden = 0;
     g_on_screen_seq = seq;
-    if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
-    g_frame_width = width, g_frame_height = height;
+    if (width != g_frame_width || height != g_frame_height) {
+      g_size_changed = 1;
+      g_frame_width = width, g_frame_height = height;
+      atomic_store_explicit(&g_frame_size, (uint64_t)width << 32 | height, memory_order_relaxed);
+    }
   }
   // The layer's place and look go with the transaction only where they are not what
   // SurfaceFlinger was last told, so a frame's transaction is as a rule its buffer and nothing
@@ -1108,7 +1138,8 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       const int had_frame = b && g_layer;
-      if (had_frame) ++g_frames;
+      if (had_frame) atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
+      int64_t target = g_hint_target_ns;
       if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
@@ -1124,12 +1155,8 @@ static void serve(int fd) {
       // release handed off). Android 13's updateTargetWorkDuration clears the same sample
       // vectors that reportActualWorkDuration appends to (native/android/performance_hint.cpp),
       // so a setter calling in from the panel's thread would race this one.
-      int64_t want;
-      pthread_mutex_lock(&g_lock);
-      want = display_clamp_period_ns(
-          g_hint_target_ns,
+      int64_t want = display_clamp_period_ns(target,
           display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
-      pthread_mutex_unlock(&g_lock);
       // Record active frame flow and retry any EAGAIN-deferred kDisplayRefresh once the socket drains.
       pthread_mutex_lock(&g_client_lock);
       if (had_frame) {
@@ -1340,11 +1367,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
-        struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
-                                .layer = g_layer};
-        ++g_layer->holds;
-        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        struct Callback* done = take_callback();
+        if (done) {
+          done->shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq,
+                                       .replaced = 1, .layer = g_layer};
+          ++g_layer->holds;
+          ASurfaceTransaction_setOnComplete(t, done, on_complete);
+        } else shutdown(g_client, SHUT_RDWR);  // cannot safely acknowledge without its fence
       }
       ASurfaceTransaction_apply(t);
       ASurfaceTransaction_delete(t);
@@ -1401,12 +1430,11 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   if (!g_started) {
     timeline_init();
     g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
-    g_started = 1;
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
+    g_started = pthread_create(&t, &attr, listen_main, NULL) == 0;
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
@@ -1480,10 +1508,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  int64_t n = g_frames;
-  pthread_mutex_unlock(&g_lock);
-  return n;
+  return atomic_load_explicit(&g_frames, memory_order_relaxed);
 }
 
 // The size of the picture the host's frames carry, as the last one said it, in one read: width
@@ -1492,20 +1517,14 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  jlong size = (jlong)g_frame_width << 32 | (jlong)g_frame_height;
-  pthread_mutex_unlock(&g_lock);
-  return size;
+  return (jlong)atomic_load_explicit(&g_frame_size, memory_order_relaxed);
 }
 
 // Whether the layer's first transaction has completed on SurfaceFlinger.
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  jboolean shown = g_layer_shown ? JNI_TRUE : JNI_FALSE;
-  pthread_mutex_unlock(&g_lock);
-  return shown;
+  return atomic_load_explicit(&g_layer_shown, memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
@@ -1575,7 +1594,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
   g_cursor_panel_w = panel_w > 0 ? (uint32_t)panel_w : 0;
   g_cursor_panel_h = panel_h > 0 ? (uint32_t)panel_h : 0;
   g_cursor_visible = visible ? 1 : 0;
-  if (g_cursor_control) {
+  if (g_cursor_control && g_layer) {
+    struct CursorLook next;
+    cursor_look(&next);
+    if (!memcmp(&g_layer->told.cursor, &next, sizeof next)) {
+      pthread_mutex_unlock(&g_lock);
+      return;
+    }
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_cursor_state(t);
     ASurfaceTransaction_apply(t);

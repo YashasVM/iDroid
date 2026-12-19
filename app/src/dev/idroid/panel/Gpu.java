@@ -262,6 +262,7 @@ final class Gpu {
             }
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return Collections.emptyList();
@@ -337,6 +338,7 @@ final class Gpu {
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Log.w(TAG, "the GPU's host did not start", e);
         }
         return Probe.REFUSED;
@@ -617,10 +619,7 @@ final class Gpu {
      * taken, and the caller tries no other host, so that iOS boots on the CPU without waiting.
      */
     private static boolean end(Process p) throws InterruptedException {
-        p.destroy();
-        if (p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) return true;
-        p.destroyForcibly();
-        return p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+        return BootWait.terminate(p);
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
@@ -650,7 +649,12 @@ final class Gpu {
     private static boolean listens(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
-        return BootWait.await(p, 15, () -> says(log, from, ready));
+        try {
+            return BootWait.await(p, 15, new BootWait.LogLine(log, from, ready));
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            throw e;
+        }
     }
 
     /**

@@ -26,8 +26,11 @@ public final class BackgroundService extends Service {
     private static final int NOTIFICATION = 2;
 
     private static volatile BackgroundService running;
+    private static volatile boolean requested;
+    private volatile int lastStart;
 
     static void start(Context c) {
+        requested = true;
         try {
             c.startForegroundService(new Intent(c, BackgroundService.class));
         } catch (RuntimeException e) {  // ForegroundServiceStartNotAllowedException, and the like
@@ -37,8 +40,9 @@ public final class BackgroundService extends Service {
 
     /** The system has ended: the notification goes, and the process is no longer held. */
     static void stop() {
+        requested = false;
         BackgroundService s = running;
-        if (s != null) s.stopSelf();
+        if (s != null) s.stopSelf(s.lastStart);
     }
 
     @Override
@@ -48,6 +52,7 @@ public final class BackgroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStart = startId;
         running = this;
         CharSequence title = Device.current(this).words(getString(R.string.running_title));
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -63,7 +68,16 @@ public final class BackgroundService extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();
-        startForeground(NOTIFICATION, n);
+        try {
+            startForeground(NOTIFICATION, n);
+        } catch (RuntimeException e) {
+            Log.w("iDroid", "foreground promotion refused", e);
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        // A fast exit can precede delivery of the start intent. Fulfil the
+        // foreground obligation, then retire only this start, never a newer one.
+        if (!requested) stopSelf(startId);
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }

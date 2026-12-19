@@ -18,6 +18,7 @@ final class DisplayLink {
     // The native display presents one panel. A previous Activity can destroy its surface
     // after the replacement has attached (for example after installing an update).
     private static volatile PanelView owner;
+    private static float layerAlpha = Float.NaN;
 
     /** Whether this device has it. */
     static final boolean LOADED = load();
@@ -44,6 +45,7 @@ final class DisplayLink {
     static synchronized void surface(PanelView view, SurfaceView target, Surface surface) {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
+        layerAlpha = Float.NaN;
         // The canvas buffer can still be cropped to the cover screen after unfolding.
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
@@ -59,7 +61,9 @@ final class DisplayLink {
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
     static synchronized void alpha(PanelView view, float alpha) {
-        if (view == owner) setAlpha(alpha);
+        if (view != owner || layerAlpha == alpha) return;
+        setAlpha(alpha);
+        layerAlpha = alpha;
     }
 
     /** Hardware cursor overlay pixels (RGBA8888). */
